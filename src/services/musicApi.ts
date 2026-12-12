@@ -1,5 +1,13 @@
 import { universalFetch } from "./httpClient";
-import { getEnabledApiEndpoints, getProxyUrl, AudioQuality, getQualityBr, MUSIC_SOURCES } from '../settings';
+import {
+  getEnabledApiEndpoints,
+  getProxyUrl,
+  getCustomParseApiUrl,
+  getXinghaiApiKey,
+  AudioQuality,
+  getQualityBr,
+  MUSIC_SOURCES,
+} from '../settings';
 import { lxSourceEngine } from './lxSourceAdapter';
 import { isSameSong, isTrialAudioDuration } from '../utils/songUtils';
 
@@ -75,7 +83,12 @@ async function postRequest(types: string, extraParams: Record<string, any>): Pro
 
   let lastError: any;
 
-  for (const endpoint of endpoints) {
+  // 过滤掉非 api.php 格式的专用节点，避免无意义的 404/HTML 解析等待
+  const genericEndpoints = endpoints.filter(
+    ep => !ep.includes('haitangw.cc') && !ep.includes('kxwa.top') && !ep.includes('zddyr.top') && !ep.includes('zrcdy.dpdns.org'),
+  );
+
+  for (const endpoint of genericEndpoints) {
     try {
       const proxyUrl = getProxyUrl();
 
@@ -89,7 +102,7 @@ async function postRequest(types: string, extraParams: Record<string, any>): Pro
 
       const fetchOptions: any = {
         method: 'GET',
-        timeoutMs: 6000,
+        timeoutMs: 4500,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Referer': `${endpoint}/`,
@@ -382,40 +395,79 @@ export const MusicApiService = {
       if (source === 'tencent') {
         const limit = 30;
         try {
-          const qqUrl = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=${page}&n=${limit}&w=${encodeURIComponent(keyword)}&format=json`;
+          const qqUrl = `https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?p=${page}&n=${limit}&w=${encodeURIComponent(keyword)}&format=json&new_json=1`;
           const response = await universalFetch(qqUrl, {
-            headers: { 'Referer': 'https://y.qq.com/' }
+            headers: { 'Referer': 'https://y.qq.com/' },
+            timeoutMs: 6000,
           });
           if (response.ok) {
             const data = await response.json();
             const songList = data?.data?.song?.list;
             if (Array.isArray(songList) && songList.length > 0) {
               return songList.map((item: any) => {
-                const songId = String(item.songmid || item.songid || '');
+                const songId = String(item.mid || item.songmid || item.songid || item.id || '');
                 const singer = Array.isArray(item.singer) ? item.singer.map((s: any) => s.name).join(', ') : '未知歌手';
-                const album = item.albumname || '未知专辑';
-                const albumId = item.albummid ? String(item.albummid) : undefined;
-                const cover = item.albummid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${item.albummid}.jpg` : null;
+                const album = firstString(item.albumname, item.album?.name, '未知专辑');
+                const albumMid = firstString(item.albummid, item.album?.mid);
+                const albumId = albumMid || undefined;
+                const cover = albumMid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albumMid}.jpg` : null;
+                const hasFlac = !!(item.sizeflac > 0 || item.file?.size_flac > 0 || item.file?.size_hires > 0);
                 return {
                   id: songId,
-                  name: firstString(item.songname, '未知歌曲'),
+                  name: firstString(item.songname, item.title, item.name, '未知歌曲'),
                   artist: singer,
                   album,
                   albumId,
                   source: 'tencent',
                   url_id: songId,
-                  pic_id: item.albummid ? String(item.albummid) : songId,
+                  pic_id: albumMid || songId,
                   lyric_id: songId,
                   pic: resolveImageUrl(cover) || null,
                   url: null,
                   duration: Number(item.interval || 0),
-                  has_hires: !!(item.sizeflac && item.sizeflac > 0),
+                  has_hires: hasFlac,
                 };
-              });
+              }).filter((s: OnlineSong) => Boolean(s.id));
             }
           }
         } catch (err) {
-          console.warn('Official tencent search failed, falling back to third-party', err);
+          console.warn('QQ shc client_search_cp failed, trying smartbox fallback:', err);
+        }
+
+        // 第 1 页兜底：QQ smartbox_new 接口
+        if (page === 1) {
+          try {
+            const sbUrl = `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(keyword)}&format=json`;
+            const sbResp = await universalFetch(sbUrl, {
+              headers: { 'Referer': 'https://y.qq.com/' },
+              timeoutMs: 5000,
+            });
+            if (sbResp.ok) {
+              const sbData = await sbResp.json();
+              const itemlist = sbData?.data?.song?.itemlist;
+              if (Array.isArray(itemlist) && itemlist.length > 0) {
+                return itemlist.map((item: any) => {
+                  const songId = String(item.mid || item.id || '');
+                  return {
+                    id: songId,
+                    name: firstString(item.name, '未知歌曲'),
+                    artist: firstString(item.singer, '未知歌手'),
+                    album: '未知专辑',
+                    source: 'tencent',
+                    url_id: songId,
+                    pic_id: songId,
+                    lyric_id: songId,
+                    pic: null,
+                    url: null,
+                    duration: 0,
+                    has_hires: false,
+                  };
+                }).filter((s: OnlineSong) => Boolean(s.id));
+              }
+            }
+          } catch (err) {
+            console.warn('QQ smartbox_new fallback failed:', err);
+          }
         }
       }
 
@@ -570,20 +622,25 @@ export const MusicApiService = {
     quality: AudioQuality | string = 'high',
     extraInfo?: { name?: string; singer?: string; artist?: string; duration?: number }
   ): Promise<string | null> {
-    const candidates = await this.getSongUrlCandidates(songId, source, quality, extraInfo);
+    const candidates = await this.getSongUrlCandidates(songId, source, quality, {
+      ...extraInfo,
+      firstOnly: true,
+    });
     return candidates.length > 0 ? candidates[0] : null;
   },
 
   /**
-   * 获取歌曲播放直链的全部可用候选源（按优先级排序）。
-   * 用于播放失败时的毫秒级智能故障转移（Failover）。
+   * 获取歌曲播放直链的可用候选源（按优先级排序）。
+   * 首次起播传 firstOnly=true 命中首个有效直链即返回（避免被已失效公共节点拖慢）；
+   * Failover 重试时全量收集以尽量遍历全部可用源。
    */
   async getSongUrlCandidates(
     songId: string,
     source: string,
     quality: AudioQuality | string = 'high',
-    extraInfo?: { name?: string; singer?: string; artist?: string; duration?: number }
+    extraInfo?: { name?: string; singer?: string; artist?: string; duration?: number; firstOnly?: boolean }
   ): Promise<string[]> {
+    const firstOnly = Boolean(extraInfo?.firstOnly);
     const q: AudioQuality = typeof quality === 'string' && ['standard', 'high', 'lossless', 'hires'].includes(quality)
       ? (quality as AudioQuality)
       : 'high';
@@ -602,65 +659,60 @@ export const MusicApiService = {
       }
     };
 
-    // 梯队 1：海棠 / 长青 SVIP 高速服务端（若启用）
-    if (enabledEndpoints.some(ep => ep.includes('haitangw.cc'))) {
+    // 梯队 0：用户自建/自定义解析节点（如填写了地址则最高优先级直连）
+    const customParseUrl = getCustomParseApiUrl();
+    if (customParseUrl) {
       try {
-        const sourceMap: Record<string, string> = { netease: 'wy', kuwo: 'kw', kugou: 'kg', tencent: 'tx', migu: 'mg' };
-        const levelMap: Record<AudioQuality, string> = { standard: 'standard', high: 'exhigh', lossless: 'lossless', hires: 'hires' };
-        const s = sourceMap[source] || source;
-        const level = levelMap[q] || 'exhigh';
-        const url = 'https://musicserver.haitangw.cc/v1/music/resolve-url';
-
-        const resp = await universalFetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source: s, rid: songId, level }),
-          timeoutMs: 3500,
+        const qMap: Record<AudioQuality, string> = { standard: '128k', high: '320k', lossless: 'flac', hires: 'hires' };
+        const xq = qMap[q] || '320k';
+        const lxSourceMap: Record<string, string> = { netease: 'wy', kuwo: 'kw', kugou: 'kg', tencent: 'tx', migu: 'mg' };
+        let reqUrl: string;
+        if (/\{(source|id|quality|br|lxSource)\}/.test(customParseUrl)) {
+          reqUrl = customParseUrl
+            .replace(/\{source\}/g, encodeURIComponent(source))
+            .replace(/\{lxSource\}/g, encodeURIComponent(lxSourceMap[source] || source))
+            .replace(/\{id\}/g, encodeURIComponent(songId))
+            .replace(/\{quality\}/g, encodeURIComponent(xq))
+            .replace(/\{br\}/g, encodeURIComponent(br));
+        } else {
+          const base = customParseUrl.replace(/\/+$/, '');
+          const u = new URL(base.endsWith('.php') || base.includes('?') ? base : `${base}/api.php`);
+          if (!u.searchParams.has('types')) u.searchParams.set('types', 'url');
+          if (!u.searchParams.has('id')) u.searchParams.set('id', songId);
+          if (!u.searchParams.has('source')) u.searchParams.set('source', source);
+          if (!u.searchParams.has('br')) u.searchParams.set('br', br);
+          reqUrl = u.toString();
+        }
+        const proxyUrl = getProxyUrl();
+        const resp = await universalFetch(reqUrl, {
+          timeoutMs: 5000,
+          proxy: proxyUrl ? { all: proxyUrl } : undefined,
         });
         if (resp.ok) {
-          const resData = await resp.json();
-          if (resData?.code === 0 && resData?.data?.url) {
-            if (isTrialApiPayload(resData.data, extraInfo?.duration)) {
-              console.warn(`[MusicApi] 跳过海棠试听直链: ${source}/${songId}`);
-            } else {
-              addCandidate(resData.data.url);
+          const text = await resp.text();
+          try {
+            const payload = JSON.parse(text);
+            const rawUrl = payload?.url || payload?.data?.url;
+            const metaObj = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+            if (rawUrl && !isTrialApiPayload(metaObj, extraInfo?.duration)) {
+              addCandidate(rawUrl);
+              if (firstOnly) return candidateUrls;
+            }
+          } catch {
+            // 若自建口直接返回纯文本 URL
+            if (/^https?:\/\//i.test(text.trim())) {
+              addCandidate(text.trim());
+              if (firstOnly) return candidateUrls;
             }
           }
         }
       } catch (e) {
-        console.warn('Haitang SVIP music resolve failed or timed out:', e);
+        console.warn('Custom parse API resolve failed:', e);
       }
     }
 
-    // 梯队 2：网易云官方高码率 direct 接口（针对网易云歌曲）
-    if (source === 'netease') {
-      try {
-        const neteaseBr = br === '1999' || br === '999' ? '999000' : '3200000';
-        const response = await universalFetch(`http://music.163.com/api/song/enhance/player/url?id=${songId}&ids=[${songId}]&br=${neteaseBr}`, {
-          headers: { 'Referer': 'http://music.163.com' },
-          timeoutMs: 5000,
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const track = data?.data?.[0];
-          if (track?.url) {
-            if (isTrialApiPayload(track, extraInfo?.duration)) {
-              console.warn(`[MusicApi] 跳过网易云官方试听直链: ${songId}`, {
-                freeTrialInfo: track.freeTrialInfo,
-                time: track.time,
-              });
-            } else {
-              addCandidate(track.url);
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('Official netease getSongUrl failed:', e);
-      }
-    }
-
-    // 梯队 3：星海音乐源 API 集群（若启用）
-    if (enabledEndpoints.some(ep => ep.includes('zddyr.top') || ep.includes('zrcdy.dpdns.org'))) {
+    // 梯队 1：星海音乐源 API 集群（新主域名 yy.kxwa.top + 备用 zrcdy.dpdns.org，支持可选 API Key）
+    if (enabledEndpoints.some(ep => ep.includes('kxwa.top') || ep.includes('zddyr.top') || ep.includes('zrcdy.dpdns.org'))) {
       try {
         const sourceMap: Record<string, string> = { netease: 'netease', kuwo: 'kw', kugou: 'kg', tencent: 'qq', migu: 'migu' };
         const qMap: Record<AudioQuality, string> = { standard: '128k', high: '320k', lossless: 'flac', hires: 'hires' };
@@ -668,14 +720,21 @@ export const MusicApiService = {
         const xq = qMap[q] || '320k';
         const songName = extraInfo?.name || '';
         const singerName = extraInfo?.singer || extraInfo?.artist || '';
+        const apiKey = getXinghaiApiKey();
 
-        const domains = ['yy.zddyr.top', 'zrcdy.dpdns.org'];
+        const domains = ['yy.kxwa.top', 'zrcdy.dpdns.org'];
         for (const domain of domains) {
-          const xurl = `https://${domain}/lx/api/?source=${s}&name=${encodeURIComponent(songName)}&singer=${encodeURIComponent(singerName)}&songmid=${songId}&quality=${xq}`;
+          let xurl = `https://${domain}/lx/api/?source=${s}&name=${encodeURIComponent(songName)}&singer=${encodeURIComponent(singerName)}&songmid=${encodeURIComponent(songId)}&quality=${xq}`;
+          if (apiKey) {
+            xurl += `&key=${encodeURIComponent(apiKey)}`;
+          }
           try {
             const resp = await universalFetch(xurl, {
               method: 'GET',
-              headers: { 'User-Agent': 'LX-Music-Mobile' },
+              headers: {
+                'User-Agent': 'LX-Music-Mobile',
+                ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+              },
               timeoutMs: 4000,
             });
             if (resp.ok) {
@@ -685,6 +744,7 @@ export const MusicApiService = {
                   console.warn(`[MusicApi] 跳过星海试听直链 (${domain}): ${source}/${songId}`);
                 } else {
                   addCandidate(xData.url);
+                  if (firstOnly) return candidateUrls;
                   break;
                 }
               }
@@ -698,8 +758,89 @@ export const MusicApiService = {
       }
     }
 
-    // 梯队 4：经典 postRequest 聚合节点（GDStudio 等）
-    if (enabledEndpoints.some(ep => !ep.includes('haitangw.cc') && !ep.includes('zddyr.top') && !ep.includes('zrcdy.dpdns.org'))) {
+    // 梯队 2：内置/自定义洛雪音源沙箱引擎（星海 v3.2.23 + 轻量 v2.1.0 + 墨澜或用户导入脚本）
+    try {
+      const lxSong = {
+        id: songId,
+        url_id: songId,
+        name: extraInfo?.name || '',
+        artist: extraInfo?.singer || extraInfo?.artist || '',
+      };
+      if (firstOnly) {
+        const lxUrl = await lxSourceEngine.getSongUrl(source, lxSong, q);
+        if (lxUrl) {
+          addCandidate(lxUrl);
+          return candidateUrls;
+        }
+      } else {
+        const lxUrls = await lxSourceEngine.getSongUrlCandidates(source, lxSong, q);
+        for (const u of lxUrls) addCandidate(u);
+      }
+    } catch (e) {
+      console.warn('LX Source Engine resolve failed:', e);
+    }
+
+    // 梯队 3：海棠 / 长青 SVIP 服务端（若启用且需客户端授权时自动跳过）
+    if (enabledEndpoints.some(ep => ep.includes('haitangw.cc'))) {
+      try {
+        const sourceMap: Record<string, string> = { netease: 'wy', kuwo: 'kw', kugou: 'kg', tencent: 'tx', migu: 'mg' };
+        const levelMap: Record<AudioQuality, string> = { standard: 'standard', high: 'exhigh', lossless: 'lossless', hires: 'hires' };
+        const s = sourceMap[source] || source;
+        const level = levelMap[q] || 'exhigh';
+        const url = 'https://musicserver.haitangw.cc/v1/music/resolve-url';
+
+        const resp = await universalFetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source: s, rid: songId, level }),
+          timeoutMs: 2500,
+        });
+        if (resp.ok) {
+          const resData = await resp.json();
+          if (resData?.code === 0 && resData?.data?.url) {
+            if (isTrialApiPayload(resData.data, extraInfo?.duration)) {
+              console.warn(`[MusicApi] 跳过海棠试听直链: ${source}/${songId}`);
+            } else {
+              addCandidate(resData.data.url);
+              if (firstOnly) return candidateUrls;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('Haitang SVIP music resolve failed or timed out:', e);
+      }
+    }
+
+    // 梯队 4：网易云官方高码率 direct 接口（针对网易云歌曲）
+    if (source === 'netease') {
+      try {
+        const neteaseBr = br === '1999' || br === '999' ? '999000' : '3200000';
+        const response = await universalFetch(`http://music.163.com/api/song/enhance/player/url?id=${songId}&ids=[${songId}]&br=${neteaseBr}`, {
+          headers: { 'Referer': 'http://music.163.com' },
+          timeoutMs: 3500,
+        });
+        if (response.ok) {
+          const data = await response.json();
+          const track = data?.data?.[0];
+          if (track?.url) {
+            if (isTrialApiPayload(track, extraInfo?.duration)) {
+              console.warn(`[MusicApi] 跳过网易云官方试听直链: ${songId}`, {
+                freeTrialInfo: track.freeTrialInfo,
+                time: track.time,
+              });
+            } else {
+              addCandidate(track.url);
+              if (firstOnly) return candidateUrls;
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('Official netease getSongUrl failed:', e);
+      }
+    }
+
+    // 梯队 5：经典 postRequest 聚合节点（GDStudio / 星之阁 等）
+    if (enabledEndpoints.some(ep => !ep.includes('haitangw.cc') && !ep.includes('kxwa.top') && !ep.includes('zddyr.top') && !ep.includes('zrcdy.dpdns.org'))) {
       try {
         const data = await postRequest('url', { id: songId, source, br });
         if (data?.url) {
@@ -712,25 +853,6 @@ export const MusicApiService = {
       } catch (err) {
         console.warn('postRequest endpoints failed:', err);
       }
-    }
-
-    // 梯队 5：内置洛雪自定义音源引擎（墨澜多后端自动容灾与无损直链解析）
-    try {
-      const lxUrl = await lxSourceEngine.getSongUrl(
-        source,
-        {
-          id: songId,
-          url_id: songId,
-          name: extraInfo?.name || '',
-          artist: extraInfo?.singer || extraInfo?.artist || ''
-        },
-        q
-      );
-      if (lxUrl) {
-        addCandidate(lxUrl);
-      }
-    } catch (e) {
-      console.warn('LX Source Engine resolve failed:', e);
     }
 
     return candidateUrls;

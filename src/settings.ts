@@ -7,7 +7,7 @@ export type MusicSource = 'netease' | 'tencent' | 'kugou' | 'kuwo' | 'migu';
  * package.json / tauri.conf.json / Cargo.toml 必须与此保持一致。
  * 显示时统一带 v 前缀。
  */
-export const APP_VERSION = '26.12.5';
+export const APP_VERSION = '26.12.12';
 
 /** 音质档位：标准 128 / 高品 320 / 无损 / Hi-Res */
 export type AudioQuality = 'standard' | 'high' | 'lossless' | 'hires';
@@ -31,11 +31,25 @@ export const DEFAULT_QUALITY: AudioQuality = 'high';
 /** 收藏在线歌曲时是否同时下载到本地；默认关闭，仅收藏 */
 export const DOWNLOAD_ON_FAVORITE_KEY = 'mp3freer_download_on_favorite';
 export const DEFAULT_DOWNLOAD_ON_FAVORITE = false;
+export const CUSTOM_PARSE_API_URL_KEY = 'mp3freer_custom_parse_api_url';
+export const XINGHAI_API_KEY = 'mp3freer_xinghai_api_key';
+export const LX_SOURCE_CONFIG_KEY = 'mp3freer_lx_source_config';
+
+export type BuiltinLxPresetId = 'auto' | 'xinghai' | 'qingliang' | 'molan';
+
+export interface LxSourceConfig {
+  mode: 'builtin' | 'custom';
+  builtinPreset: BuiltinLxPresetId;
+  customName?: string;
+  customScript?: string;
+  customUrl?: string;
+  updatedAt?: number;
+}
 
 export const API_ENDPOINTS = [
+  'https://yy.kxwa.top',
   'https://musicserver.haitangw.cc',
   'https://api.xingzhige.com',
-  'https://yy.zddyr.top',
   'https://music-api.gdstudio.xyz',
 ];
 
@@ -47,24 +61,24 @@ export interface ApiEndpointInfo {
 
 export const API_ENDPOINT_INFOS: ApiEndpointInfo[] = [
   {
+    url: 'https://yy.kxwa.top',
+    name: '星海音乐源 API 集群 (新主域名)',
+    desc: '支持网易/酷我/酷狗/咪咕高品与无损流（备用 zrcdy.dpdns.org；可选配授权 Key 解除限流）'
+  },
+  {
     url: 'https://musicserver.haitangw.cc',
     name: '海棠 / 长青 SVIP 高速源',
-    desc: '极速响应 (200ms)，支持酷我/网易/酷狗等多平台车机高品质与无损流'
+    desc: '部分时段需新版客户端授权校验，受限时自动跳过不影响后续节点'
   },
   {
     url: 'https://api.xingzhige.com',
     name: '星之阁 API 节点',
-    desc: '多平台聚合搜索与音频直链解析节点'
-  },
-  {
-    url: 'https://yy.zddyr.top',
-    name: '星海音乐源 API 集群',
-    desc: '多平台聚合解析源，支持酷我、咪咕、QQ、酷狗等歌曲直链'
+    desc: '备用公共聚合搜索与音频解析节点'
   },
   {
     url: 'https://music-api.gdstudio.xyz',
     name: 'GDStudio 经典音源节点',
-    desc: '经典公共音乐 API 服务，覆盖全网多平台搜索与基础音频'
+    desc: '公共音乐 API 节点（部分时段源站波动时会自动回退后续音源）'
   }
 ];
 
@@ -186,11 +200,11 @@ export function getEnabledApiEndpoints(): string[] {
     try {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
-        // 只保留是字符串且以 http 开头的合法 URL，过滤掉被污染或手改坏的值
-        const valid = parsed.filter(
-          (ep): ep is string => typeof ep === 'string' && /^https?:\/\//i.test(ep)
-        );
-        // 校验后回写，剔除脏数据；若全部非法则走默认
+        // 只保留是字符串且以 http 开头的合法 URL，并将已失效的旧星海域名平滑迁移至新主域名
+        const migrated = parsed
+          .filter((ep): ep is string => typeof ep === 'string' && /^https?:\/\//i.test(ep))
+          .map(ep => (ep.includes('yy.zddyr.top') ? 'https://yy.kxwa.top' : ep));
+        const valid = Array.from(new Set(migrated));
         if (valid.length > 0) return valid;
       }
     } catch (e) {
@@ -199,6 +213,79 @@ export function getEnabledApiEndpoints(): string[] {
   }
   // Default: all enabled
   return [...API_ENDPOINTS];
+}
+
+export function getCustomParseApiUrl(): string {
+  if (typeof window === 'undefined') return '';
+  return (localStorage.getItem(CUSTOM_PARSE_API_URL_KEY) || '').trim();
+}
+
+export function setCustomParseApiUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  const clean = (url || '').trim();
+  if (clean) {
+    localStorage.setItem(CUSTOM_PARSE_API_URL_KEY, clean);
+  } else {
+    localStorage.removeItem(CUSTOM_PARSE_API_URL_KEY);
+  }
+}
+
+export function getXinghaiApiKey(): string {
+  if (typeof window === 'undefined') return '';
+  return (localStorage.getItem(XINGHAI_API_KEY) || '').trim();
+}
+
+export function setXinghaiApiKey(key: string): void {
+  if (typeof window === 'undefined') return;
+  const clean = (key || '').trim();
+  if (clean) {
+    localStorage.setItem(XINGHAI_API_KEY, clean);
+  } else {
+    localStorage.removeItem(XINGHAI_API_KEY);
+  }
+}
+
+const DEFAULT_LX_SOURCE_CONFIG: LxSourceConfig = {
+  mode: 'builtin',
+  builtinPreset: 'auto',
+};
+
+export function getLxSourceConfig(): LxSourceConfig {
+  if (typeof window === 'undefined') return { ...DEFAULT_LX_SOURCE_CONFIG };
+  const raw = localStorage.getItem(LX_SOURCE_CONFIG_KEY);
+  if (!raw) return { ...DEFAULT_LX_SOURCE_CONFIG };
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const preset = ['auto', 'xinghai', 'qingliang', 'molan'].includes(parsed.builtinPreset)
+        ? (parsed.builtinPreset as BuiltinLxPresetId)
+        : 'auto';
+      const mode = parsed.mode === 'custom' && typeof parsed.customScript === 'string' && parsed.customScript.trim()
+        ? 'custom'
+        : 'builtin';
+      return {
+        mode,
+        builtinPreset: preset,
+        customName: typeof parsed.customName === 'string' ? parsed.customName : undefined,
+        customScript: typeof parsed.customScript === 'string' ? parsed.customScript : undefined,
+        customUrl: typeof parsed.customUrl === 'string' ? parsed.customUrl : undefined,
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+      };
+    }
+  } catch (e) {
+    console.warn('Failed to parse LX source config', e);
+  }
+  return { ...DEFAULT_LX_SOURCE_CONFIG };
+}
+
+export function setLxSourceConfig(config: LxSourceConfig): void {
+  if (typeof window === 'undefined') return;
+  localStorage.setItem(LX_SOURCE_CONFIG_KEY, JSON.stringify(config));
+}
+
+export function resetLxSourceConfig(): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem(LX_SOURCE_CONFIG_KEY);
 }
 
 export function setEnabledApiEndpoints(endpoints: string[]) {

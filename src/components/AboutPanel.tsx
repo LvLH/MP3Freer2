@@ -1,28 +1,35 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { AlertCircle, Disc, Cloud, Download, Upload, RefreshCw, Sparkles, Key, Server, ArrowUpCircle, ArrowDownCircle, FolderOpen, RotateCcw } from 'lucide-react';
+import { AlertCircle, Disc, Cloud, Download, Upload, RefreshCw, Sparkles, Key, Server, ArrowUpCircle, ArrowDownCircle, FolderOpen, RotateCcw, Link, FileUp } from 'lucide-react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   API_ENDPOINT_INFOS,
   APP_VERSION,
+  BuiltinLxPresetId,
   getCustomDownloadPath,
+  getCustomParseApiUrl,
   getDefaultSearchSource,
   getEnabledApiEndpoints,
+  getLxSourceConfig,
   getPreferredQuality,
   getPreloadNextSong,
+  getXinghaiApiKey,
   MUSIC_SOURCES,
   MusicSource,
   QUALITY_OPTIONS,
   AudioQuality,
   resolveDefaultDownloadDir,
+  setCustomParseApiUrl,
   setDefaultSearchSource,
   setDownloadPath,
   setEnabledApiEndpoints,
   setPreferredQuality,
   setPreloadNextSong,
+  setXinghaiApiKey,
 } from '../settings';
 import { usePlayer } from '../context/PlayerContext';
 import { useToast } from '../context/ToastContext';
 import { resourceCache } from '../services/cache';
+import { BUILTIN_PRESET_LABELS, COMMUNITY_LX_PRESETS, lxSourceEngine } from '../services/lxSourceAdapter';
 import { ensureDirectory } from '../services/rustBridge';
 import { getSyncServerUrl, setSyncServerUrl, DEFAULT_SYNC_CODE, generateRandomSyncCode } from '../services/syncService';
 import { isAndroid } from '../utils/platform';
@@ -48,8 +55,94 @@ export const AboutPanel: React.FC = () => {
   const [customDownloadPath, setCustomDownloadPathState] = useState<string>(() => getCustomDownloadPath());
   const [defaultDownloadPath, setDefaultDownloadPath] = useState<string>('');
   const [downloadPathInput, setDownloadPathInput] = useState<string>(() => getCustomDownloadPath());
+  const [customParseInput, setCustomParseInput] = useState<string>(() => getCustomParseApiUrl());
+  const [xinghaiKeyInput, setXinghaiKeyInput] = useState<string>(() => getXinghaiApiKey());
+  const [lxConfigState, setLxConfigState] = useState(() => getLxSourceConfig());
+  const [lxEngineInfo, setLxEngineInfo] = useState(() => lxSourceEngine.getEngineInfo());
+  const [lxUrlInput, setLxUrlInput] = useState<string>(() => getLxSourceConfig().customUrl || '');
+  const [lxPasteScript, setLxPasteScript] = useState<string>('');
+  const [showLxPasteBox, setShowLxPasteBox] = useState<boolean>(false);
+  const [isImportingLx, setIsImportingLx] = useState<boolean>(false);
   const toast = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lxFileInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshLxState = () => {
+    setLxConfigState(getLxSourceConfig());
+    setLxEngineInfo(lxSourceEngine.getEngineInfo());
+    resourceCache.clear();
+  };
+
+  const handleSwitchBuiltinPreset = (presetId: BuiltinLxPresetId) => {
+    lxSourceEngine.switchBuiltinPreset(presetId);
+    refreshLxState();
+    toast.success(`已切换音源引擎：${BUILTIN_PRESET_LABELS[presetId].name}`);
+  };
+
+  const handleResetLxSource = () => {
+    lxSourceEngine.resetToDefault();
+    refreshLxState();
+    toast.success('已恢复默认内置智能聚合音源');
+  };
+
+  const handleImportLxFromUrl = async (targetUrl: string, options?: { name?: string; mirrorUrl?: string }) => {
+    if (isImportingLx) return;
+    setIsImportingLx(true);
+    try {
+      const res = await lxSourceEngine.importScriptFromUrl(targetUrl, options);
+      if (res.ok) {
+        refreshLxState();
+        toast.success(`已成功导入并启用音源：${res.label}`);
+      } else {
+        toast.error(res.error || '导入失败');
+      }
+    } finally {
+      setIsImportingLx(false);
+    }
+  };
+
+  const handleLxFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const text = String(reader.result || '');
+      setIsImportingLx(true);
+      try {
+        const res = await lxSourceEngine.loadCustomScript(text, {
+          name: file.name.replace(/\.(js|txt)$/i, ''),
+        });
+        if (res.ok) {
+          refreshLxState();
+          toast.success(`已导入本地音源并生效：${res.label}`);
+        } else {
+          toast.error(res.error || '导入失败');
+        }
+      } finally {
+        setIsImportingLx(false);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  };
+
+  const handleSavePastedLxScript = async () => {
+    if (isImportingLx) return;
+    setIsImportingLx(true);
+    try {
+      const res = await lxSourceEngine.loadCustomScript(lxPasteScript);
+      if (res.ok) {
+        refreshLxState();
+        setShowLxPasteBox(false);
+        setLxPasteScript('');
+        toast.success(`已加载粘贴的自定义音源：${res.label}`);
+      } else {
+        toast.error(res.error || '脚本校验未通过');
+      }
+    } finally {
+      setIsImportingLx(false);
+    }
+  };
 
   useEffect(() => {
     setInputCode(syncCode);
@@ -351,18 +444,87 @@ export const AboutPanel: React.FC = () => {
                   </label>
                 ))}
               </div>
+
+              {/* 自建解析节点与星海授权密钥 */}
+              <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12, borderTop: '1px solid rgba(255, 255, 255, 0.06)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 110 }}>自建解析 API：</span>
+                  <input
+                    type="text"
+                    value={customParseInput}
+                    onChange={e => setCustomParseInput(e.target.value)}
+                    placeholder="选填：如 https://your-api.com 或带 {source}/{id}/{quality} 模板"
+                    className="input-field"
+                    style={{ flex: 1, minWidth: 200, padding: '6px 10px', fontSize: 12, fontFamily: 'monospace' }}
+                  />
+                  <button
+                    className="source-tab"
+                    style={{ padding: '6px 12px', fontSize: 12 }}
+                    onClick={() => {
+                      const clean = customParseInput.trim();
+                      if (clean && !/^https?:\/\//i.test(clean)) {
+                        toast.error('自建解析地址需以 http:// 或 https:// 开头');
+                        return;
+                      }
+                      setCustomParseApiUrl(clean);
+                      resourceCache.clear();
+                      toast.success(clean ? '已保存自建解析节点，将优先使用' : '已清除自建解析节点');
+                    }}
+                  >
+                    保存
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 110 }}>星海授权 Key：</span>
+                  <input
+                    type="text"
+                    value={xinghaiKeyInput}
+                    onChange={e => setXinghaiKeyInput(e.target.value)}
+                    placeholder="选填：如在星海申请了授权密钥可填于此以解除公共每日限流"
+                    className="input-field"
+                    style={{ flex: 1, minWidth: 200, padding: '6px 10px', fontSize: 12, fontFamily: 'monospace' }}
+                  />
+                  <button
+                    className="source-tab"
+                    style={{ padding: '6px 12px', fontSize: 12 }}
+                    onClick={() => {
+                      const clean = xinghaiKeyInput.trim();
+                      setXinghaiApiKey(clean);
+                      resourceCache.clear();
+                      toast.success(clean ? '已保存星海授权 Key' : '已清除星海授权 Key');
+                    }}
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
           <div className="setting-row" style={{ alignItems: 'flex-start' }}>
             <div style={{ flex: 1 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Sparkles size={16} style={{ color: '#ec4899' }} />
-                <span style={{ fontWeight: 600, fontSize: 14 }}>内置扩展音源引擎（洛雪自定义源沙箱）</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Sparkles size={16} style={{ color: '#ec4899' }} />
+                  <span style={{ fontWeight: 600, fontSize: 14 }}>扩展音源引擎（洛雪自定义源沙箱）</span>
+                </div>
+                {lxConfigState.mode === 'custom' && (
+                  <button
+                    className="source-tab"
+                    style={{ padding: '4px 10px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    onClick={handleResetLxSource}
+                  >
+                    <RotateCcw size={12} />
+                    恢复默认内置源
+                  </button>
+                )}
               </div>
               <p style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 4 }}>
-                系统已自动挂载内置的沙箱音源引擎，当第三方 API 节点受限或无版权时自动激活多平台备用直链解析。
+                支持切换内置开箱可用音源，也支持从 URL / 本地 <code>.js</code> 文件随时导入社区新版洛雪音源（LX Music v2 规范）。
               </p>
+
+              {/* 当前挂载状态 */}
               <div
                 style={{
                   marginTop: 10,
@@ -370,20 +532,136 @@ export const AboutPanel: React.FC = () => {
                   background: 'rgba(236, 72, 153, 0.08)',
                   borderRadius: 8,
                   border: '1px solid rgba(236, 72, 153, 0.2)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between'
                 }}
               >
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span style={{ fontWeight: 600, fontSize: 13, color: '#f472b6' }}>墨澜聚合音源 v4.5.1</span>
-                    <span style={{ fontSize: 10, background: '#10b981', color: '#fff', padding: '1px 5px', borderRadius: 4 }}>已就绪</span>
-                  </div>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2, display: 'block' }}>
-                    全平台支持 FLAC 无损；酷我 / QQ / 网易 / 酷狗 / 咪咕多平台自动故障转移轮询
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 600, fontSize: 13, color: '#f472b6' }}>{lxEngineInfo.sourceName}</span>
+                  <span
+                    style={{
+                      fontSize: 10,
+                      background: lxEngineInfo.instances.some(i => !i.hasError) ? '#10b981' : '#ef4444',
+                      color: '#fff',
+                      padding: '1px 6px',
+                      borderRadius: 4,
+                    }}
+                  >
+                    {lxConfigState.mode === 'custom' ? '自定义生效中' : lxEngineInfo.sourceStatus}
                   </span>
                 </div>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, display: 'block' }}>
+                  当前运行实例：{lxEngineInfo.instances.map(i => i.label).join(' / ') || '无'}
+                </span>
+              </div>
+
+              {/* 内置预设选择 */}
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>内置预设音源切换：</div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {(Object.keys(BUILTIN_PRESET_LABELS) as BuiltinLxPresetId[]).map(presetId => {
+                    const active = lxConfigState.mode === 'builtin' && lxConfigState.builtinPreset === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        className={`source-tab ${active ? 'active' : ''}`}
+                        style={{ padding: '6px 10px', fontSize: 12 }}
+                        title={BUILTIN_PRESET_LABELS[presetId].desc}
+                        onClick={() => handleSwitchBuiltinPreset(presetId)}
+                      >
+                        {BUILTIN_PRESET_LABELS[presetId].name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 社区高可用一键在线更新/拉取 */}
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
+                  一键在线导入社区开源洛雪源（内置 GitHub 加速镜像重试）：
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {COMMUNITY_LX_PRESETS.map(preset => (
+                    <button
+                      key={preset.id}
+                      className="source-tab"
+                      style={{ padding: '5px 10px', fontSize: 12 }}
+                      disabled={isImportingLx}
+                      title={preset.desc}
+                      onClick={() => void handleImportLxFromUrl(preset.url, { name: preset.name, mirrorUrl: preset.mirrorUrl })}
+                    >
+                      {isImportingLx ? '拉取中...' : preset.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 自定义 URL / 本地文件 / 粘贴导入 */}
+              <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    value={lxUrlInput}
+                    onChange={e => setLxUrlInput(e.target.value)}
+                    placeholder="粘贴洛雪音源 .js 远程链接 (支持 https://...js)"
+                    className="input-field"
+                    style={{ flex: 1, minWidth: 200, padding: '6px 10px', fontSize: 12, fontFamily: 'monospace' }}
+                  />
+                  <button
+                    className="source-tab active"
+                    style={{ padding: '6px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    disabled={isImportingLx}
+                    onClick={() => void handleImportLxFromUrl(lxUrlInput)}
+                  >
+                    <Link size={12} />
+                    在线导入
+                  </button>
+                  <button
+                    className="source-tab"
+                    style={{ padding: '6px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    disabled={isImportingLx}
+                    onClick={() => lxFileInputRef.current?.click()}
+                  >
+                    <FileUp size={12} />
+                    导入本地 .js
+                  </button>
+                  <button
+                    className="source-tab"
+                    style={{ padding: '6px 10px', fontSize: 12 }}
+                    onClick={() => setShowLxPasteBox(prev => !prev)}
+                  >
+                    {showLxPasteBox ? '收起粘贴框' : '粘贴代码'}
+                  </button>
+                  <input
+                    ref={lxFileInputRef}
+                    type="file"
+                    accept=".js,.txt,application/javascript,text/javascript"
+                    style={{ display: 'none' }}
+                    onChange={handleLxFileSelected}
+                  />
+                </div>
+
+                {showLxPasteBox && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <textarea
+                      value={lxPasteScript}
+                      onChange={e => setLxPasteScript(e.target.value)}
+                      placeholder="请在此粘贴完整的洛雪自定义音源 .js 脚本源码..."
+                      rows={5}
+                      className="input-field"
+                      style={{ width: '100%', padding: '8px 10px', fontSize: 12, fontFamily: 'monospace', resize: 'vertical' }}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                      <button
+                        className="source-tab active"
+                        style={{ padding: '6px 14px', fontSize: 12 }}
+                        disabled={isImportingLx || !lxPasteScript.trim()}
+                        onClick={() => void handleSavePastedLxScript()}
+                      >
+                        校验并启用脚本
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
